@@ -175,6 +175,26 @@ class Store:
         self.state = root / "state.json"
         self.log = root / "events.log"
         self.poll_health_file = root / "poll-health.json"
+        self.backfill_file = root / "backfill.cursor"
+
+    def load_backfill_cursor(self) -> int | None:
+        try:
+            raw = self.backfill_file.read_text(encoding="ascii")
+        except FileNotFoundError:
+            return None
+        value = int(raw.strip())
+        if value < 0:
+            raise ValueError("backfill cursor must be non-negative")
+        return value
+
+    def save_backfill_cursor(self, message_id: int) -> None:
+        self.ensure()
+        temporary = self.backfill_file.with_suffix(".cursor.tmp")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as stream:
+            stream.write(str(message_id))
+        os.replace(temporary, self.backfill_file)
 
     def poll_health(self) -> dict:
         try:

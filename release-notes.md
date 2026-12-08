@@ -10,6 +10,12 @@ about: one short entry per release, newest first
 
 ## Built, not yet released
 
+## v2.9.13 — 2026-12-08
+
+**TL;DR:** Backfill advances a durable cursor across every visible hub-history page, including pages with no addressed messages. Each pass is capped at five 200-message pages and logs pages, rows, addressed messages and cursor ids; later passes resume. This prevents a long outage from hiding later addressed messages behind 200 unrelated ones. The 24-hour delivery bound is unchanged.
+
+**Action:** Install only on test seats after arch gives the window; estate-wide deployment is not authorized.
+
 ## v2.9.12 — 2026-12-08
 
 **TL;DR:** `comms stats --json` reports successful and failed hub poll times, poll age, the current failure run and the last error class. `comms status` says retrying while failures continue, reserving WEDGED for a loop with no result for over 300 seconds. No poll timeout or delivery change.
