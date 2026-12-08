@@ -467,6 +467,15 @@ class MessageStore(Queue):
     def save_position(self, queue_id, last_event_id):
         return self._side().save_position(queue_id, last_event_id)
 
+    def start_polling(self):
+        return self._side().start_polling()
+
+    def poll_succeeded(self):
+        return self._side().poll_succeeded()
+
+    def poll_failed(self, error):
+        return self._side().poll_failed(error)
+
     def load_position(self):
         return self._side().load_position()
 
