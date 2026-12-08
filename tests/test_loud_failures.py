@@ -928,6 +928,20 @@ class HistoryTransport(FakeTransport):
         return super().call_endpoint(url, method, request)
 
 
+class PagedHistoryTransport(HistoryTransport):
+    """Honor the hub's num_after limit, unlike the older history fake."""
+
+    def call_endpoint(self, url, method="GET", request=None):
+        if url == "messages" and method == "GET":
+            self.history_calls.append(request)
+            anchor = int(request["anchor"])
+            before = [m for m in self.history if m["id"] == anchor]
+            after = [m for m in self.history if m["id"] > anchor]
+            return {"result": "success",
+                    "messages": before + after[:int(request["num_after"])]}
+        return super().call_endpoint(url, method, request)
+
+
 def test_last_message_id_is_the_durable_marker(seat):
     """last_event_id dies with the queue; a message id does not."""
     from agent_comms.store import Store
@@ -1028,6 +1042,75 @@ def test_a_fresh_seat_does_not_replay_all_history(seat):
                          operations.load_credential(operations.load_settings().identity))
     assert operations._catch_up(hub, store, lambda e: None, "fresh") == 0
     assert transport.history_calls == [], "a fresh seat must not read history at all"
+
+
+def test_backfill_reaches_an_addressed_message_after_200_unaddressed_rows(seat):
+    """A five-day gap can have many visible messages but none for this seat."""
+    store = operations.message_store(seat / ".comms")
+    store.receive(hub_id="500", sender="agent-eco-arch", body="earlier")
+
+    history = [_history_msg(i, 1) for i in range(501, 751)]
+    for message in history:
+        message["flags"] = []
+        message["subject"] = "unrelated"
+        message["content"] = "unrelated"
+    history[729 - 501] = _history_msg(729, 1)
+    transport = PagedHistoryTransport(history=history)
+    operations.run_daemon(transport_factory=lambda credential: transport,
+                          max_iterations=1)
+    assert 729 in {m.id for m in store.all()}
+    assert len(transport.history_calls) >= 2
+
+
+def test_backfill_page_cap_resumes_next_pass_and_does_not_skip_old_mail(seat):
+    store = operations.message_store(seat / ".comms")
+    store.receive(hub_id="500", sender="agent-eco-arch", body="earlier")
+    history = [_history_msg(i, 1) for i in range(501, 1701)]
+    for message in history:
+        message.update(flags=[], subject="unrelated", content="unrelated")
+    history[1600 - 501] = _history_msg(1600, 1)
+    transport = PagedHistoryTransport(history=history)
+    hub = operations.Hub(transport, operations.load_settings(),
+                         operations.load_credential(operations.load_settings().identity))
+    seen = []
+    def handle(event):
+        if event["flags"]:
+            seen.append(event["message"]["id"])
+            return True
+        return False
+
+    assert operations._catch_up(hub, store, handle, "first") == 0
+    assert len(transport.history_calls) == operations.BACKFILL_PAGES_PER_PASS
+    assert store.backfill_cursor() == 1500
+    assert operations._catch_up(hub, store, handle, "next") == 1
+    assert seen == [1600]
+    assert store.backfill_cursor() == 1700
+    log = (seat / ".comms" / "events.log").read_text()
+    assert "first: backfilled 0 addressed message(s)" in log
+    assert "pages 5; cursor 500 -> 1500" in log
+    assert "next: backfilled 1 addressed message(s)" in log
+
+
+def test_live_newer_message_does_not_jump_over_older_gap(seat):
+    store = operations.message_store(seat / ".comms")
+    store.receive(hub_id="500", sender="agent-eco-arch", body="earlier")
+    history = [_history_msg(i, 1) for i in range(501, 801)]
+    for message in history:
+        message.update(flags=[], subject="unrelated", content="unrelated")
+    history[729 - 501] = _history_msg(729, 1)
+    history[800 - 501] = _history_msg(800, 1)
+    transport = PagedHistoryTransport(
+        history=history,
+        event_batches=[{"result": "success", "events": [
+            {"id": 1, "type": "message", "flags": ["mentioned"],
+             "message": history[800 - 501]}]}],
+    )
+    notified = []
+    operations.run_daemon(transport_factory=lambda credential: transport,
+                          max_iterations=1, on_mention=notified.append)
+    assert {729, 800} <= {m.id for m in store.all()}
+    assert store.backfill_cursor() == 800
+    assert [m.id for m in notified] == [800, 729]
 
 
 def test_the_backstop_catches_a_queue_that_stopped_delivering(seat, monkeypatch):
