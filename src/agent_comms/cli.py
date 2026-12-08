@@ -43,7 +43,8 @@ def status() -> None:
         click.echo(f"\n{st.detail}")
         sys.exit(EXIT_FAULT)
     daemon = st.daemon
-    receiving = daemon is not None and daemon.running and not daemon.stale
+    receiving = (daemon is not None and daemon.running and not daemon.stale
+                 and not daemon.retrying)
     # Receiving and waking are two halves, and a seat can have either without the
     # other. "ready" means both: a daemon with no wake trigger stores every
     # mention and answers none, which is the same reassuring green light over a

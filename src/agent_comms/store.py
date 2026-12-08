@@ -102,6 +102,11 @@ class DaemonState:
     pid: int | None = None
     last_tick: datetime | None = None
     detail: str = ""
+    last_successful_poll_at: datetime | None = None
+    last_failed_poll_at: datetime | None = None
+    failing_since: datetime | None = None
+    last_error_kind: str | None = None
+    started_at: datetime | None = None
 
     #: Zulip's own heartbeat turns the loop over about every 54s (measured), so
     #: a tick older than this means the loop is not turning even though a
@@ -110,9 +115,23 @@ class DaemonState:
 
     @property
     def silent_for(self) -> float | None:
-        if self.last_tick is None:
+        latest = max((stamp for stamp in (
+            self.started_at, self.last_successful_poll_at, self.last_failed_poll_at
+        ) if stamp is not None), default=self.last_tick)
+        if latest is None:
             return None
-        return (datetime.now(tz=timezone.utc) - self.last_tick).total_seconds()
+        return (datetime.now(tz=timezone.utc) - latest).total_seconds()
+
+    @property
+    def retrying(self) -> bool:
+        return self.running and not self.stale and self.failing_since is not None
+
+    @property
+    def poll_age_seconds(self) -> int | None:
+        if self.last_successful_poll_at is None:
+            return None
+        return max(0, int((datetime.now(tz=timezone.utc)
+                           - self.last_successful_poll_at).total_seconds()))
 
     @property
     def stale(self) -> bool:
@@ -130,10 +149,13 @@ class DaemonState:
             )
         if self.stale:
             return (
-                f"running (pid {self.pid}) but WEDGED — {ago}, and Zulip's heartbeat "
-                "should turn the loop over about every minute. Replace it: "
+                f"running (pid {self.pid}) but WEDGED — no poll result for "
+                f"{_ago(gap or 0)}. Replace it: "
                 "comms daemon --restart"
             )
+        if self.retrying:
+            return (f"running (pid {self.pid}), retrying: {self.last_error_kind} "
+                    f"since {self.failing_since.isoformat(timespec='seconds')}")
         return f"running (pid {self.pid}), {ago}"
 
 
@@ -152,6 +174,42 @@ class Store:
         self.messages = root / "messages.jsonl"
         self.state = root / "state.json"
         self.log = root / "events.log"
+        self.poll_health_file = root / "poll-health.json"
+
+    def poll_health(self) -> dict:
+        try:
+            value = json.loads(self.poll_health_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def _write_poll_health(self, value: dict) -> None:
+        self.ensure()
+        temporary = self.poll_health_file.with_suffix(".json.tmp")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream)
+        os.replace(temporary, self.poll_health_file)
+
+    def start_polling(self) -> None:
+        value = self.poll_health()
+        value.update(started_at=datetime.now(tz=timezone.utc).isoformat(timespec="seconds"),
+                     failing_since=None)
+        self._write_poll_health(value)
+
+    def poll_succeeded(self) -> None:
+        value = self.poll_health()
+        value.update(last_successful_poll_at=datetime.now(tz=timezone.utc).isoformat(timespec="seconds"),
+                     failing_since=None)
+        self._write_poll_health(value)
+
+    def poll_failed(self, error: Exception) -> None:
+        value = self.poll_health()
+        now = datetime.now(tz=timezone.utc).isoformat(timespec="seconds")
+        value.update(last_failed_poll_at=now, failing_since=value.get("failing_since") or now,
+                     last_error_kind=type(error).__name__)
+        self._write_poll_health(value)
 
     def ensure(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -208,8 +266,19 @@ class Store:
             if pid is not None:
                 detail = "pid read from the kernel's lock table; the lock file is empty"
 
-        return DaemonState(running=running, pid=pid if running else None,
-                           last_tick=last_tick, detail=detail)
+        poll = self.poll_health()
+        def stamp(key: str) -> datetime | None:
+            try:
+                return datetime.fromisoformat(poll[key]) if poll.get(key) else None
+            except (TypeError, ValueError):
+                return None
+
+        return DaemonState(
+            running=running, pid=pid if running else None, last_tick=last_tick,
+            detail=detail, last_successful_poll_at=stamp("last_successful_poll_at"),
+            last_failed_poll_at=stamp("last_failed_poll_at"),
+            failing_since=stamp("failing_since"),
+            last_error_kind=poll.get("last_error_kind"), started_at=stamp("started_at"))
 
     def lock_holder_pid(self) -> int | None:
         """Ask the OS which process holds the daemon lock.
