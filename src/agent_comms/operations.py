@@ -2478,6 +2478,7 @@ def run_daemon(
     store = message_store(settings.state_dir)
     store.ensure()
     lock = store.acquire_daemon_lock()  # released by the OS when this process ends
+    store.start_polling()
 
     for notice in credential.notices:
         store.record("warn", notice)
@@ -2544,8 +2545,10 @@ def run_daemon(
         iterations += 1
         try:
             events = hub.get_events(registration)
+            store.poll_succeeded()
             backoff = 1
         except QueueGapError as exc:
+            store.poll_failed(exc)
             # No longer "messages are lost": note it, re-register, then read
             # channel history forward on the next pass through the loop.
             store.record("warn", f"{exc} Re-registering and backfilling.")
@@ -2556,6 +2559,7 @@ def run_daemon(
             store.record("info", "daemon stopped by operator")
             break
         except Exception as exc:  # transport hiccup, not a contract failure
+            store.poll_failed(exc)
             store.record("warn", f"event fetch failed ({exc}); retrying in {backoff}s")
             time.sleep(backoff)
             backoff = min(backoff * 2, 60)
@@ -3110,6 +3114,14 @@ def stats(**kw) -> dict:
         "oldest_undelivered": min((m.when for m in waiting), default=""),
         "daemon": daemon.summary(),
         "daemon_running": daemon.running,
+        "last_successful_poll_at": (daemon.last_successful_poll_at.isoformat(timespec="seconds")
+                                    if daemon.last_successful_poll_at else None),
+        "poll_age_seconds": daemon.poll_age_seconds,
+        "last_failed_poll_at": (daemon.last_failed_poll_at.isoformat(timespec="seconds")
+                                if daemon.last_failed_poll_at else None),
+        "failing_since": (daemon.failing_since.isoformat(timespec="seconds")
+                          if daemon.failing_since else None),
+        "last_error_kind": daemon.last_error_kind,
         "last_successful_wake": last_wake["at"] if last_wake else "",
         "last_successful_wake_outcome": last_wake["outcome"] if last_wake else "never",
     }
