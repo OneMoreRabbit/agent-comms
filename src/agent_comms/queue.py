@@ -484,6 +484,24 @@ class MessageStore(Queue):
             row = db.execute("SELECT MAX(CAST(hub_id AS INTEGER)) m FROM messages").fetchone()
         return int(row["m"] or 0)
 
+    def backfill_cursor(self) -> int:
+        cursor = self._side().load_backfill_cursor()
+        if cursor is None or cursor == 0:
+            # A fresh seat does not replay all channel history. Once it first
+            # handles live mail, that id becomes the starting history marker.
+            marker = self.last_message_id()
+            if cursor is None or marker > 0:
+                cursor = marker
+                self._side().save_backfill_cursor(cursor)
+        return cursor or 0
+
+    def advance_backfill_cursor(self, message_id: int) -> None:
+        if message_id > self.backfill_cursor():
+            self._side().save_backfill_cursor(message_id)
+
+    def has_hub_id(self, hub_id: int) -> bool:
+        return self._find(hub_id) is not None
+
     def record(self, level, message):
         return self._side().record(level, message)
 

@@ -2517,6 +2517,7 @@ def run_daemon(
     # one signal that has to stay trustworthy.
     store.record_build(build_id())
     store.save_position(registration.queue_id, registration.last_event_id)
+    store.backfill_cursor()  # fix the starting history id before live events advance the store
 
     # Google is opt-in and shares this supervised process, not a second daemon.
     # A failure in that worker has its own log boundary and cannot stop hub
@@ -2815,6 +2816,11 @@ def run_daemon(
 #: and that is the number worth spending an API call on. Twelve calls an hour
 #: against a hub this seat already long-polls continuously is not a cost.
 BACKSTOP_SECS = 300
+# One pass may scan at most 1,000 visible messages. The cursor is durable;
+# the next five-minute pass takes the remainder, so a large outage cannot
+# occupy the daemon forever before it returns to the event queue.
+BACKFILL_PAGE_SIZE = 200
+BACKFILL_PAGES_PER_PASS = 5
 #: Slow-changing facts, §4a. Not on the hot path: resolution is per send.
 CONFIG_REFRESH_SECS = 300
 
@@ -2857,28 +2863,43 @@ def _event_from_message(msg: dict) -> dict:
 
 
 def _catch_up(hub: Hub, store: Store, handle, reason: str) -> int:
-    """Read everything after the last handled message and run it through `handle`.
+    """Read channel history after the durable backfill cursor in bounded pages.
 
-    Returns how many were recovered. Says so in the log either way: "backfilled
-    0" is the evidence that a gap cost nothing, and it is the line that turns
-    "any messages sent meanwhile are lost" into a measured claim.
+    The cursor advances over every visible row, including those not addressed
+    to this seat. Otherwise 200 unrelated rows trap it forever and hide every
+    later addressed message. A pass has a page cap; the next backstop pass
+    resumes from the cursor. Re-reading a page after an interrupted pass is
+    safe because already stored hub ids are skipped.
     """
-    since = store.last_message_id()
+    since = store.backfill_cursor()
     if since <= 0:
         # Nothing handled yet. A full history replay on a fresh seat would
         # notify the agent about every message ever sent to the channel, which
         # is worse than the gap. Start from now.
         return 0
-    try:
-        missed = hub.messages_after(since)
-    except Exception as exc:  # noqa: BLE001 - the queue path still works
-        store.record("warn", f"{reason}: could not read channel history to catch up ({exc})")
-        return 0
-    recovered = sum(bool(handle(_event_from_message(msg))) for msg in missed)
-    store.record("info",
-                 f"{reason}: backfilled {recovered} addressed message(s) from "
-                 f"{len(missed)} history row(s) "
-                 f"after id {since}")
+    cursor = since
+    pages = seen = recovered = 0
+    for _ in range(BACKFILL_PAGES_PER_PASS):
+        try:
+            missed = hub.messages_after(cursor, limit=BACKFILL_PAGE_SIZE)
+        except Exception as exc:  # noqa: BLE001 - the queue path still works
+            store.record("warn", f"{reason}: could not read channel history to catch up ({exc})")
+            break
+        pages += 1
+        if not missed:
+            break
+        for msg in missed:
+            mid = int(msg["id"])
+            if not store.has_hub_id(mid):
+                recovered += bool(handle(_event_from_message(msg)))
+            seen += 1
+            cursor = mid
+        store.advance_backfill_cursor(cursor)
+        if len(missed) < BACKFILL_PAGE_SIZE:
+            break
+    store.record("info", f"{reason}: backfilled {recovered} addressed message(s) "
+                         f"from {seen} history row(s) after id {since}; "
+                         f"pages {pages}; cursor {since} -> {cursor}")
     return recovered
 
 
